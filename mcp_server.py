@@ -798,12 +798,19 @@ def _fts_search_chunks(conn, fts_query, doc_ids, doc_id=None, chunk_type=None, l
 
 
 def _rank_tokens(text: str) -> list[str]:
+    """Tokens for ranking. Hyphen/slash compounds are split the way the FTS
+    tokenizer splits them, so a query "SA-312" scores text written "SA 312"
+    (and the reverse). Dots are kept: "3.2", "B16.5", "219.1" stay whole."""
     tokens = []
     for token in TOKEN_RE.findall(text or ""):
         clean = token.strip("._/-").lower()
         if len(clean) < 2 or clean in RANK_STOP_WORDS:
             continue
-        tokens.append(clean)
+        parts = [p for p in re.split(r"[-/]", clean) if len(p) >= 2 or p.isdigit()]
+        if len(parts) > 1:
+            tokens.extend(p for p in parts if p not in RANK_STOP_WORDS)
+        else:
+            tokens.append(clean)
     return tokens
 
 
