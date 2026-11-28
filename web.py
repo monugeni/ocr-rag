@@ -3070,7 +3070,10 @@ def _ingest_one(jid, file_path, project, filename, stage_prefix=""):
     conn = get_conn()
     try:
         api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if ext == ".pdf":
+        # Images (.tif drawings, scans) take the same path as PDFs: per-page
+        # OCR at 300 dpi plus chunks and embeddings (see page_ocr.py).
+        # extract_image() timed out on large drawing scans and stored nothing.
+        if ext == ".pdf" or ext in {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}:
             tracker.update(jid, status="running", stage=f"{prefix}Fast PDF structure extraction")
             doc_id = ingest_fast_pdf(
                 conn,

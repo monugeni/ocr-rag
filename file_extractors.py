@@ -139,20 +139,30 @@ def extract_archive(archive_path: str, dest_dir: Path) -> list[str]:
 # ---------------------------------------------------------------------------
 
 def extract_image(image_path: str) -> tuple[list[dict], list[dict]]:
-    """OCR an image file via tesseract -> (pages, sections)."""
+    """OCR an image file (every frame of a multi-page TIFF) -> (pages, sections).
+
+    Uses page_ocr (tesseract psm 3, >= 300 dpi, one thread, long timeout);
+    the old single tesseract call with a 120 s timeout returned nothing for
+    large drawing scans.
+    """
+    import page_ocr
+
     try:
-        result = subprocess.run(
-            ['tesseract', str(image_path), 'stdout', '-l', 'eng'],
-            capture_output=True, text=True, timeout=120,
-        )
-        text = result.stdout.strip()
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        text = ''
+        from PIL import Image
+        Image.MAX_IMAGE_PIXELS = None
+        with Image.open(image_path) as im:
+            frames = getattr(im, 'n_frames', 1) or 1
+    except Exception:
+        frames = 1
 
-    if not text:
-        return [], []
-
-    pages = [{'page_num': 1, 'content': text, 'breadcrumb': ''}]
+    pages = []
+    for n in range(1, frames + 1):
+        try:
+            res = page_ocr.ocr_page(image_path, n)
+        except Exception:
+            continue
+        if res['text'].strip():
+            pages.append({'page_num': n, 'content': res['text'], 'breadcrumb': ''})
     return pages, []
 
 

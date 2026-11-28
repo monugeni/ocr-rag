@@ -15,8 +15,9 @@ Rules:
 - Existing digital text is never replaced. OCR lines whose words are already
   in the page text are dropped; only new lines are appended after a line
   "[OCR]". Re-running replaces the previous [OCR] block, never stacks it.
-- Words below MIN_WORD_CONF tesseract confidence are dropped (line noise in
-  hatching and linework).
+- Words with no letter or digit are dropped (line noise from hatching).
+  Low-confidence words are kept: on scanned TIFFs a confidence filter of 40
+  dropped real grades and sizes (TP316L, A312, 219.1).
 """
 from __future__ import annotations
 
@@ -32,7 +33,7 @@ OCR_MARKER = "[OCR]"
 CHUNK_SOURCE = "page_ocr"
 CHUNK_TYPE = "ocr"
 IMAGE_SUFFIXES = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp"}
-MIN_WORD_CONF = 40
+MIN_WORD_CONF = 0   # keep every word: a filter at 40 dropped real grades (TP316L, A312, 219.1) on scans
 THIN_PAGE_CHARS = 200
 LARGE_FORMAT_PT = 1180      # longer side >= ~A3 (420 mm = 1190 pt): drawing sheet
 SCAN_IMAGE_COVERAGE = 0.4   # raster image covers >= 40% of the page ...
@@ -183,7 +184,7 @@ def tesseract_lines(png, dpi: int) -> tuple[list[str], float, int]:
             conf = float(parts[10])
         except ValueError:
             continue
-        if not word or conf < MIN_WORD_CONF:
+        if not word or conf < MIN_WORD_CONF or not any(ch.isalnum() for ch in word):
             continue
         key = (int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
         if key not in lines:

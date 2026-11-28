@@ -49,7 +49,7 @@ def main() -> int:
         for f in args.folder:
             rows += conn.execute(
                 "SELECT id, project, title FROM documents "
-                "WHERE project = ? OR project LIKE ? ORDER BY project, id",
+                "WHERE project = ? OR project LIKE ? ESCAPE '\\' ORDER BY project, id",
                 (f, f.replace("%", r"\%").replace("_", r"\_") + "/%"),
             ).fetchall()
         for i in args.doc_id:

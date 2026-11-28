@@ -93,7 +93,12 @@ def select_docs(conn, args):
 
 def plan_pages(conn, docs, args):
     """Return list of task dicts, plus per-reason counts and skipped counts."""
-    done = {r[0] for r in conn.execute("SELECT page_id FROM page_ocr_runs WHERE status = 'done'")}
+    if args.redo_before:
+        done = {r[0] for r in conn.execute(
+            "SELECT page_id FROM page_ocr_runs WHERE status = 'done' AND ran_at >= ?",
+            (args.redo_before,))}
+    else:
+        done = {r[0] for r in conn.execute("SELECT page_id FROM page_ocr_runs WHERE status = 'done'")}
     tasks, missing = [], []
     reasons = Counter()
     already = 0
@@ -155,11 +160,10 @@ def apply_result(conn, task, res, sha, embedder):
         added, page["page_num"], page["breadcrumb"] or "",
         {"reason": task["reason"], "dpi": res["dpi"], "mean_conf": res["mean_conf"],
          "engine": "tesseract psm3", "run": "reocr_pages"})
-    has_emb = conn.execute(
-        "SELECT 1 FROM page_embeddings pe JOIN pages p ON p.id = pe.page_id WHERE p.doc_id = ? LIMIT 1",
-        (page["doc_id"],)).fetchone()
+    # Always embed: documents that had no text before OCR have no embeddings
+    # yet, and a later full-document embed replaces these rows (no duplicates).
     # Encode before writing so the SQLite write lock is held only briefly.
-    vecs = embed_chunks(embedder.get(), new_chunks) if (new_chunks and has_emb) else []
+    vecs = embed_chunks(embedder.get(), new_chunks) if new_chunks else []
 
     old_ids = [r[0] for r in conn.execute(
         "SELECT id FROM chunks WHERE page_id = ? AND chunk_type = ? "
@@ -235,6 +239,9 @@ def main() -> int:
     ap.add_argument("--dpi", type=int, default=300)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--redo", action="store_true")
+    ap.add_argument("--redo-before", metavar="UTC_TIME",
+                    help="redo pages whose last run is older than this (page_ocr_runs.ran_at, "
+                         "UTC 'YYYY-MM-DD HH:MM:SS'); newer pages are skipped, so restarts resume")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if not (args.folder or args.doc_id or args.all):
