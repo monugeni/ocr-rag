@@ -1244,7 +1244,11 @@ register_correction_tools(mcp, get_db)
 
 @mcp.tool()
 def list_folders() -> ToolResult:
-    """List top-level folders with aggregate document and page counts."""
+    """List all projects (top-level folders) with document and page counts.
+
+    Same result as list_projects. Each entry's `project` value is the folder
+    path to pass as `project` to the search and navigation tools.
+    """
     with get_db() as conn:
         exact_stats = {
             row["project"]: {
@@ -1277,6 +1281,16 @@ def list_folders() -> ToolResult:
                 "total_pages": pages,
             })
         return results
+
+
+@mcp.tool()
+def list_projects() -> ToolResult:
+    """List all projects (top-level folders) with document and page counts.
+
+    Alias of list_folders: same handler, same result. Each entry's `project`
+    value is the folder path to pass as `project` to the search tools.
+    """
+    return list_folders()
 
 
 @mcp.tool()
@@ -2513,6 +2527,7 @@ def semantic_search(
 
 _CORE_TOOL_NAMES = frozenset({
     "list_folders",
+    "list_projects",
     "list_folder_entries",
     "list_documents",
     "get_document_info",

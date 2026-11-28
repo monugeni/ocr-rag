@@ -941,6 +941,18 @@ def chunk_text(text: str, chunk_size: int = 256, overlap: int = 50) -> list[str]
     return chunks
 
 
+_SENTENCE_MODELS: dict = {}
+
+
+def _sentence_model(model_name):
+    """Load a sentence-transformers model once per process (batch runs embed
+    hundreds of documents; reloading per document wasted ~1 s each)."""
+    if model_name not in _SENTENCE_MODELS:
+        from sentence_transformers import SentenceTransformer
+        _SENTENCE_MODELS[model_name] = SentenceTransformer(model_name)
+    return _SENTENCE_MODELS[model_name]
+
+
 def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
     """Compute optional semantic embeddings.
 
@@ -968,7 +980,7 @@ def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
     })
 
     print(f"  Computing embeddings ({model_name})...")
-    model = SentenceTransformer(model_name)
+    model = _sentence_model(model_name)
 
     pages = conn.execute(
         "SELECT id, page_num, content, breadcrumb FROM pages "

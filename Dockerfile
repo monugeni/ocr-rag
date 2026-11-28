@@ -9,8 +9,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # ponytail: app lives at /btrfs/ocr-rag inside the container too — the DB and
 # docchecker store absolute paths, so mirroring the prod path avoids any migration.
 WORKDIR /btrfs/ocr-rag
+# Semantic search (semantic_search tool + ingest embeddings). The old systemd venv
+# had these; the first Docker image (2026-08-07) dropped them, so semantic_search
+# failed with "numpy is required". CPU-only torch wheel: no CUDA on this host.
+RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.12.0+cpu
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# Bake the embedding model into the image so the container needs no network at
+# query time (HF_HUB_OFFLINE below). all-MiniLM-L6-v2 runs locally on CPU.
+ENV HF_HOME=/opt/hf
+RUN python3 -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 COPY . .
 
 # docchecker defaults its worker python to <app>/venv/bin/python; no venv here
