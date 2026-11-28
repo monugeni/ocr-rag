@@ -118,6 +118,37 @@ python web.py --db docs.db --port 8201 --mcp-port 8200
 
 The web UI chat uses the same MCP tools exposed on the local MCP server, so the in-app assistant and external MCP clients investigate folder documents through the same interface.
 
+## Page OCR (drawings, scans, image files)
+
+`ingest_fast_pdf` OCRs a page with local tesseract (psm 3, 300 dpi) when it
+is an image file (.tif/.tiff/.png/.jpg), is classed `drawing`, has under 200
+characters of text, is a large sheet (longer side >= ~A3), is mostly a raster
+image with little text, or has >= 5000 vector paths. The rules live in
+`page_ocr.py`. OCR never replaces digital text: only lines with new words are
+appended after an `[OCR]` line and stored as `ocr` chunks.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OCR_RAG_PAGE_OCR` | `1` | `0` turns page OCR off for uploads |
+| `OCR_RAG_PAGE_OCR_DPI` | `300` | render resolution (minimum 300) |
+| `OCR_RAG_PAGE_OCR_WORKERS` | `2` | parallel tesseract processes per upload |
+
+Backfill existing documents (resumable; progress in table `page_ocr_runs`):
+
+```bash
+docker run --rm --cpus 2 --network none -v /btrfs/ocr-rag:/btrfs/ocr-rag \
+  --entrypoint python3 ocr-rag-ocr-rag reocr_pages.py \
+  --db /btrfs/ocr-rag/data/docs.db --folder "J281 - Tender documents" [--dry-run]
+```
+
+Embeddings for semantic_search (resumable, one document per commit):
+
+```bash
+docker run --rm --cpus 1 --network none -v /btrfs/ocr-rag:/btrfs/ocr-rag \
+  --entrypoint python3 ocr-rag-ocr-rag embed_backfill.py \
+  --db /btrfs/ocr-rag/data/docs.db --all --threads 1
+```
+
 ## MCP OAuth configuration
 
 External clients connect to the public OCR-RAG MCP URL and discover BYOM from

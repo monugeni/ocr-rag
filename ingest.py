@@ -25,6 +25,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Optional
@@ -987,14 +988,6 @@ def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
         "WHERE doc_id = ? ORDER BY page_num",
         (doc_id,)
     ).fetchall()
-
-    # Delete existing embeddings for these pages
-    page_ids = [p['id'] for p in pages]
-    if page_ids:
-        ph = ','.join('?' * len(page_ids))
-        conn.execute(f"DELETE FROM page_embeddings WHERE page_id IN ({ph})", page_ids)
-
-    total_chunks = 0
     stored_chunks = conn.execute(
         """SELECT c.id, c.page_id, c.chunk_index, c.text, c.breadcrumb,
                   c.chunk_type, c.metadata
@@ -1004,7 +997,13 @@ def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
            ORDER BY c.page_start, c.chunk_index, c.id""",
         (doc_id,),
     ).fetchall()
+    # End the read transaction before the slow encode so no lock is held.
+    conn.commit()
 
+    # Encode first, write after: model.encode can take minutes on a large
+    # document, and holding SQLite's write lock that long made live uploads
+    # and correction tools fail with "database is locked" (2026-11-28).
+    rows = []
     if stored_chunks:
         embedding_inputs = [
             f"Breadcrumb: {row['breadcrumb']}\n\n{row['text']}".strip()
@@ -1013,46 +1012,31 @@ def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
         ]
         embeddings = model.encode(embedding_inputs)
         for row, emb in zip(stored_chunks, embeddings):
-            conn.execute(
-                "INSERT INTO page_embeddings "
-                "(page_id, chunk_id, chunk_index, chunk_text, breadcrumb, chunk_type, "
-                "embedding, model, metadata) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    row["page_id"],
-                    row["id"],
-                    row["chunk_index"],
-                    row["text"],
-                    row["breadcrumb"] or "",
-                    row["chunk_type"] or "text",
-                    emb.astype(np.float32).tobytes(),
-                    model_name,
-                    row["metadata"],
-                )
+            rows.append((
+                row["page_id"],
+                row["id"],
+                row["chunk_index"],
+                row["text"],
+                row["breadcrumb"] or "",
+                row["chunk_type"] or "text",
+                emb.astype(np.float32).tobytes(),
+                model_name,
+                row["metadata"],
+            ))
+        source = "stored retrieval chunks"
+    else:
+        for page in pages:
+            chunks = structured_chunks_for_embedding(
+                page['content'],
+                page['breadcrumb'] or '',
             )
-            total_chunks += 1
-        conn.commit()
-        print(f"  Embeddings: {total_chunks} stored retrieval chunks from {len(pages)} pages")
-        return
-
-    for page in pages:
-        chunks = structured_chunks_for_embedding(
-            page['content'],
-            page['breadcrumb'] or '',
-        )
-        if not chunks:
-            continue
-
-        chunk_texts = [chunk['text'] for chunk in chunks]
-        embeddings = model.encode(chunk_texts)
-
-        for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
-            conn.execute(
-                "INSERT INTO page_embeddings "
-                "(page_id, chunk_index, chunk_text, breadcrumb, chunk_type, embedding, model, metadata) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
+            if not chunks:
+                continue
+            embeddings = model.encode([chunk['text'] for chunk in chunks])
+            for i, (chunk, emb) in enumerate(zip(chunks, embeddings)):
+                rows.append((
                     page['id'],
+                    None,
                     i,
                     chunk['text'],
                     chunk.get('breadcrumb', ''),
@@ -1060,12 +1044,24 @@ def compute_embeddings(conn, doc_id, model_name='all-MiniLM-L6-v2'):
                     emb.astype(np.float32).tobytes(),
                     model_name,
                     json.dumps({"source": "legacy_page_chunk"}, ensure_ascii=False),
-                )
-            )
-            total_chunks += 1
+                ))
+        source = "chunks"
 
+    # Short write transaction: replace this document's embeddings.
+    page_ids = [p['id'] for p in pages]
+    if page_ids:
+        ph = ','.join('?' * len(page_ids))
+        conn.execute(f"DELETE FROM page_embeddings WHERE page_id IN ({ph})", page_ids)
+    conn.executemany(
+        "INSERT INTO page_embeddings "
+        "(page_id, chunk_id, chunk_index, chunk_text, breadcrumb, chunk_type, "
+        "embedding, model, metadata) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
     conn.commit()
-    print(f"  Embeddings: {total_chunks} chunks from {len(pages)} pages")
+    total_chunks = len(rows)
+    print(f"  Embeddings: {total_chunks} {source} from {len(pages)} pages")
 
 
 def compute_embeddings_for_project(conn, project, model_name='all-MiniLM-L6-v2'):
@@ -1523,6 +1519,61 @@ def _page_type_from_fast_chunks(chunks: list[dict], page_num: int, content: str)
     return classify_page(content, page_num)
 
 
+def _apply_page_ocr(source_path: Path, pages: list[dict], chunks: list[dict]) -> dict:
+    """OCR drawing / scanned / image pages in place (see page_ocr.py).
+
+    Appends only new words to each page's content and adds [OCR] chunks, so
+    digital text is kept as extracted. Returns a summary for the metadata.
+    """
+    import page_ocr
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    summary = {"engine": "tesseract psm3", "dpi": page_ocr.page_ocr_dpi(),
+               "pages": 0, "pages_with_new_text": 0, "failed": 0}
+    if not page_ocr.can_ocr(source_path):
+        return summary
+    is_img = page_ocr.is_image_file(source_path)
+    geom = page_ocr.page_geometry(source_path)
+    todo = []
+    for page in pages:
+        reason = page_ocr.ocr_reason(
+            page.get("page_type"), len((page.get("content") or "").strip()),
+            is_img, geom.get(int(page["page_num"])),
+        )
+        if reason:
+            todo.append((page, reason))
+    summary["pages"] = len(todo)
+    if not todo:
+        return summary
+    print(f"  Page OCR: {len(todo)} page(s) at {summary['dpi']} dpi...")
+    t0 = time.time()
+    with ThreadPoolExecutor(page_ocr.page_ocr_workers()) as ex:
+        futs = {
+            ex.submit(page_ocr.ocr_page, source_path, int(page["page_num"]), summary["dpi"]): (page, reason)
+            for page, reason in todo
+        }
+        for fut in as_completed(futs):
+            page, reason = futs[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:  # noqa: BLE001 - one bad page must not fail the upload
+                summary["failed"] += 1
+                print(f"  Page OCR failed on page {page['page_num']}: {exc}")
+                continue
+            content, added = page_ocr.merge_ocr_text(page.get("content") or "", res["lines"])
+            if not added:
+                continue
+            page["content"] = content
+            chunks.extend(page_ocr.ocr_chunk_dicts(
+                added, int(page["page_num"]), page.get("breadcrumb") or "",
+                {"reason": reason, "dpi": res["dpi"], "mean_conf": res["mean_conf"],
+                 "engine": "tesseract psm3", "run": "ingest"},
+            ))
+            summary["pages_with_new_text"] += 1
+    summary["seconds"] = round(time.time() - t0, 1)
+    return summary
+
+
 def ingest_fast_pdf(
     conn: sqlite3.Connection,
     pdf_path: Path,
@@ -1541,10 +1592,18 @@ def ingest_fast_pdf(
     breadcrumbs. It does not require Marker output.
     """
     from fast_pipeline import run_fast_pipeline
+    import page_ocr
 
     print(f"\nFast ingesting: {pdf_path.name}")
     with tempfile.TemporaryDirectory(prefix="ocr-rag-fast-ingest-") as tmp:
-        artifacts = run_fast_pipeline(pdf_path, Path(tmp), ocr=ocr, ocr_jobs=ocr_jobs)
+        pipeline_input = pdf_path
+        if page_ocr.is_image_file(pdf_path):
+            # .tif/.png etc. cannot go through the Poppler tools directly; wrap
+            # the image in a text-less PDF for structure, OCR supplies the text.
+            img_dir = Path(tmp) / "image-pdf"
+            img_dir.mkdir()
+            pipeline_input = page_ocr.image_to_pdf(pdf_path, img_dir)
+        artifacts = run_fast_pipeline(pipeline_input, Path(tmp), ocr=ocr, ocr_jobs=ocr_jobs)
 
     chunks = []
     chunk_dicts = [asdict(chunk) for chunk in artifacts.chunks]
@@ -1578,11 +1637,15 @@ def ingest_fast_pdf(
             "breadcrumb": section.get("breadcrumb") or "",
         })
 
+    extractor = dict(artifacts.extractor)
+    if page_ocr.page_ocr_enabled():
+        extractor["page_ocr"] = _apply_page_ocr(pdf_path, pages, chunks)
+
     title = artifacts.document_title or pdf_path.stem.replace('-', ' ').replace('_', ' ')
     metadata = {
         "document_type": "fast_pdf",
         "document_context": asdict(artifacts.document_context),
-        "extractor": artifacts.extractor,
+        "extractor": extractor,
         "warnings": artifacts.warnings,
         "heading_count": len(artifacts.headings),
         "toc_entry_count": len(artifacts.toc_entries),

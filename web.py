@@ -3080,7 +3080,7 @@ def _ingest_one(jid, file_path, project, filename, stage_prefix=""):
                 skip_embeddings=False,
                 api_key=api_key,
                 ocr=_fast_pipeline_ocr_enabled(),
-                ocr_jobs=4,
+                ocr_jobs=2,
             )
         else:
             tracker.update(jid, status="running", stage=f"{prefix}Extracting text & headings")
