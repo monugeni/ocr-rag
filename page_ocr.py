@@ -37,7 +37,9 @@ MIN_WORD_CONF = 0   # keep every word: a filter at 40 dropped real grades (TP316
 THIN_PAGE_CHARS = 200
 LARGE_FORMAT_PT = 1180      # longer side >= ~A3 (420 mm = 1190 pt): drawing sheet
 SCAN_IMAGE_COVERAGE = 0.4   # raster image covers >= 40% of the page ...
-SCAN_MAX_CHARS = 1500       # ... and the text layer is modest: scanned page
+SCAN_MAX_CHARS_PER_A4 = 200 # ... and < 200 text chars per A4-equivalent area (O-008:
+                            # full-page images that carry a good text layer are skipped)
+A4_AREA_PT2 = 595.0 * 842.0
 VECTOR_PATHS = 5000         # vector drawing: linework and outlined text, no raster
 CHUNK_CHARS = 1200
 TESSERACT_TIMEOUT_S = 1200
@@ -126,8 +128,10 @@ def ocr_reason(page_type: str | None, text_chars: int,
     if geometry:
         if max(geometry.get("width", 0), geometry.get("height", 0)) >= LARGE_FORMAT_PT:
             return "large_format"
+        area = max(1.0, geometry.get("width", 0) * geometry.get("height", 0))
+        per_a4 = text_chars / (area / A4_AREA_PT2)
         if (geometry.get("image_coverage", 0) >= SCAN_IMAGE_COVERAGE
-                and text_chars < SCAN_MAX_CHARS):
+                and per_a4 < SCAN_MAX_CHARS_PER_A4):
             return "scanned"
         if geometry.get("paths", 0) >= VECTOR_PATHS:
             return "vector_drawing"
