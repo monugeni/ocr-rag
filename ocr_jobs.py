@@ -25,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 def _init(threads: int) -> None:
     os.environ["OCR_RAG_DOCTR_THREADS"] = str(threads)
-    os.environ["OMP_THREAD_LIMIT"] = "1"
+    # Do not set OMP_THREAD_LIMIT here: it also caps torch (docTR) to one
+    # thread. Tesseract sets it for its own subprocess.
 
 
 def _run(job: dict, path: str, dpi: int) -> dict:
