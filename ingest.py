@@ -1560,6 +1560,11 @@ def _apply_page_ocr(source_path: Path, pages: list[dict], chunks: list[dict]) ->
                 summary["failed"] += 1
                 print(f"  Page OCR failed on page {page['page_num']}: {exc}")
                 continue
+            own_chars = len((page.get("content") or "").strip())
+            if page_ocr.ocr_text_page(page.get("page_type"), own_chars, res["mean_conf"],
+                                      res["text"], geom.get(int(page["page_num"]))):
+                page["page_type"] = "text"  # scanned text page, not a drawing
+                summary["pages_reclassified_text"] = summary.get("pages_reclassified_text", 0) + 1
             content, added = page_ocr.merge_ocr_text(page.get("content") or "", res["lines"])
             if not added:
                 continue

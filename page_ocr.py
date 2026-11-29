@@ -138,6 +138,33 @@ def ocr_reason(page_type: str | None, text_chars: int,
     return None
 
 
+def ocr_text_page(page_type: str | None, own_chars: int, mean_conf: float,
+                  ocr_text: str, geometry: dict | None = None) -> bool:
+    """True if a page classed 'drawing' only because it had no text layer is,
+    by its OCR, really a scanned TEXT page (so it should be page_type 'text').
+
+    classify_page() calls any page under 60 chars a drawing, so every scanned
+    spec or contract page got the ranked_search drawing penalty. A real
+    drawing's OCR is low-confidence fragments; a text page's is confident,
+    word-like, multi-word lines. Large sheets are never reclassified.
+    Measured 2026-11-29 on 6,272 such pages: 2,247 reclassify; drawing TIFFs
+    (confidence 34-44) and vendor drawings stay drawings.
+    """
+    if (page_type or "") != "drawing" or own_chars >= 60:
+        return False
+    if geometry and max(geometry.get("width", 0), geometry.get("height", 0)) >= LARGE_FORMAT_PT:
+        return False
+    if (mean_conf or 0) < 80:
+        return False
+    words = (ocr_text or "").split()
+    if len(words) < 40:
+        return False
+    lines = [ln for ln in ocr_text.split("\n") if ln.strip()]
+    per_line = len(words) / max(1, len(lines))
+    wordlike = sum(1 for w in words if re.fullmatch(r"[A-Za-z][a-z]{2,}[.,;:]?", w)) / len(words)
+    return (per_line >= 5 and wordlike >= 0.45) or (per_line >= 4 and wordlike >= 0.6)
+
+
 def render_page(src, page_num: int, dpi: int, work_dir) -> tuple[Path, int]:
     """Render one page to a grayscale PNG at >= dpi. Returns (png, dpi used)."""
     src = Path(src)

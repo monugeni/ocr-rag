@@ -124,7 +124,8 @@ def plan_pages(conn, docs, args):
                 continue
             reasons[reason] += 1
             tasks.append({"doc": d, "src": src, "page_id": p["id"],
-                          "page_num": p["page_num"], "reason": reason})
+                          "page_num": p["page_num"], "reason": reason,
+                          "geometry": geom.get(p["page_num"])})
     return tasks, reasons, already, missing
 
 
@@ -149,7 +150,7 @@ class Embedder:
 
 
 def apply_result(conn, task, res, sha, embedder):
-    page = conn.execute("SELECT id, doc_id, page_num, content, breadcrumb FROM pages WHERE id = ?",
+    page = conn.execute("SELECT id, doc_id, page_num, content, breadcrumb, page_type FROM pages WHERE id = ?",
                         (task["page_id"],)).fetchone()
     if page is None:
         return {"status": "page_gone"}
@@ -176,6 +177,10 @@ def apply_result(conn, task, res, sha, embedder):
     if content != before:
         conn.execute("UPDATE pages SET content = ?, char_count = ? WHERE id = ?",
                      (content, len(content), page["id"]))
+    own = len(page_ocr.strip_ocr_block(before).strip())
+    if page_ocr.ocr_text_page(page["page_type"], own, res["mean_conf"], res["text"],
+                              task.get("geometry")):
+        conn.execute("UPDATE pages SET page_type = 'text' WHERE id = ?", (page["id"],))
 
     inserted = []
     if new_chunks:
@@ -228,6 +233,46 @@ def note_docs(conn, doc_ids, dpi):
     conn.commit()
 
 
+def reclassify_done_pages(conn, docs, dry_run=False):
+    """Apply page_ocr.ocr_text_page to pages already OCR'd (page_ocr_runs),
+    using the stored OCR text and confidence: scanned text pages classed
+    'drawing' become 'text'. One corrections row per changed document."""
+    import fitz  # PyMuPDF; page size only (large sheets never change)
+    changed = {}
+    for d in docs:
+        rows = conn.execute(
+            """SELECT p.id, p.page_num, p.page_type, p.content, r.mean_conf, r.ocr_text
+               FROM pages p JOIN page_ocr_runs r ON r.page_id = p.id AND r.status = 'done'
+               WHERE p.doc_id = ? AND p.page_type = 'drawing'""", (d["id"],)).fetchall()
+        if not rows:
+            continue
+        sizes = {}
+        src = Path(d["pdf_path"] or "")
+        if src.suffix.lower() == ".pdf" and src.exists():
+            try:
+                with fitz.open(str(src)) as pdf:
+                    for i, pg in enumerate(pdf, start=1):
+                        sizes[i] = {"width": pg.rect.width, "height": pg.rect.height}
+            except Exception:  # noqa: BLE001
+                pass
+        pages = [r for r in rows if page_ocr.ocr_text_page(
+            r["page_type"], len(page_ocr.strip_ocr_block(r["content"] or "").strip()),
+            r["mean_conf"], r["ocr_text"] or "", sizes.get(r["page_num"]))]
+        if not pages:
+            continue
+        changed[d["id"]] = [r["page_num"] for r in pages]
+        if dry_run:
+            continue
+        conn.executemany("UPDATE pages SET page_type = 'text' WHERE id = ?", [(r["id"],) for r in pages])
+        conn.execute(
+            "INSERT INTO corrections (doc_id, category, action, payload, created_by) "
+            "VALUES (?, 'page', 'reclassify_page', ?, 'reocr_pages')",
+            (d["id"], json.dumps({"pages": changed[d["id"]], "from": "drawing", "to": "text",
+                                  "rule": "page_ocr.ocr_text_page"})))
+        conn.commit()
+    return changed
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -243,6 +288,8 @@ def main() -> int:
                     help="redo pages whose last run is older than this (page_ocr_runs.ran_at, "
                          "UTC 'YYYY-MM-DD HH:MM:SS'); newer pages are skipped, so restarts resume")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--reclassify-only", action="store_true",
+                    help="no OCR: turn already-OCR'd scanned text pages from 'drawing' into 'text'")
     args = ap.parse_args()
     if not (args.folder or args.doc_id or args.all):
         ap.error("give --folder, --doc-id or --all")
@@ -250,6 +297,12 @@ def main() -> int:
 
     conn = connect(args.db)
     docs = select_docs(conn, args)
+    if args.reclassify_only:
+        changed = reclassify_done_pages(conn, docs, dry_run=args.dry_run)
+        print(f"{'Would reclassify' if args.dry_run else 'Reclassified'} "
+              f"{sum(len(v) for v in changed.values())} pages in {len(changed)} docs "
+              f"(drawing -> text)", flush=True)
+        return 0
     tasks, reasons, already, missing = plan_pages(conn, docs, args)
     if args.limit:
         tasks = tasks[: args.limit]
