@@ -3023,6 +3023,9 @@ def mark_running_lines(page_lines: dict[int, list[LogicalLine]], pages: list[Pag
 
 SECTION_ONLY_RE = re.compile(
     r"^(section|part|chapter)\s*[-–:.]?\s*([IVXLC]+|\d{1,2}|[A-Z])\s*[-–:.]?$", re.IGNORECASE)
+OUTLINE_JUNK_RE = re.compile(
+    r"^(?:model|layout\s*\d*|sheets?(?: and views)?|index|page\s*[-.]?\s*\d+|sheet\s*\d+|\d+|"
+    r"[A-Za-z0-9]+-model|[0-9A-Z]{4,}(?:[-_][0-9A-Z]+){2,})$", re.IGNORECASE)
 BARE_LABEL_RE = re.compile(r"^(notes?|note\s*\d+|n\.?b\.?|remarks?)\s*[:.\-–]?$", re.IGNORECASE)
 
 
@@ -3065,6 +3068,11 @@ def headings_from_bookmarks(pdf_path: Path, page_lines: dict[int, list[LogicalLi
     toc = [(int(lvl), normalize_space(title), int(page)) for lvl, title, page in toc
            if normalize_space(title) and 1 <= int(page) <= max(page_lines or {0: None})]
     if len(toc) < 5:
+        return None
+    # CAD exports (AutoCAD etc.) bookmark every sheet as "Model", "Layout1",
+    # "Sheets and Views", a sheet id or a bare number: not a document outline.
+    junk = sum(1 for _l, t, _p in toc if OUTLINE_JUNK_RE.match(t))
+    if junk / len(toc) > 0.3:
         return None
     max_level = max(lvl for lvl, _t, _p in toc)
     cursor: dict[int, int] = {}          # page -> position after the last matched line
