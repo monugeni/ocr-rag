@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -273,7 +274,8 @@ DOCTR_OVERLAP = 300
 DOCTR_WHOLE_MAX = 3600   # pages up to this many px on the long side go in one piece
 
 _DOCTR = None
-_DOCTR_LOCK = None
+_DOCTR_INIT_LOCK = threading.Lock()   # guards model creation
+_DOCTR_LOCK = threading.Lock()        # serialises inference (upload threads share one model)
 
 
 def ocr_router_enabled() -> bool:
@@ -297,15 +299,15 @@ def doctr_wanted(page_type: str | None, own_chars: int, source_is_image: bool = 
 
 
 def _doctr_model():
-    global _DOCTR, _DOCTR_LOCK
+    global _DOCTR
     if _DOCTR is None:
-        import threading
-        import torch
-        from doctr.models import ocr_predictor
-        torch.set_num_threads(int(os.environ.get("OCR_RAG_DOCTR_THREADS", "2")))
-        _DOCTR = ocr_predictor(det_arch="fast_base", reco_arch="crnn_vgg16_bn",
-                               pretrained=True, assume_straight_pages=True)
-        _DOCTR_LOCK = threading.Lock()
+        with _DOCTR_INIT_LOCK:
+            if _DOCTR is None:
+                import torch
+                from doctr.models import ocr_predictor
+                torch.set_num_threads(int(os.environ.get("OCR_RAG_DOCTR_THREADS", "2")))
+                _DOCTR = ocr_predictor(det_arch="fast_base", reco_arch="crnn_vgg16_bn",
+                                       pretrained=True, assume_straight_pages=True)
     return _DOCTR, _DOCTR_LOCK
 
 

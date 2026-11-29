@@ -149,6 +149,37 @@ docker run --rm --cpus 1 --network none -v /btrfs/ocr-rag:/btrfs/ocr-rag \
   --db /btrfs/ocr-rag/data/docs.db --all --threads 1
 ```
 
+### OCR router (docTR) — O-009
+
+`OCR_RAG_OCR_ROUTER=1` (set in docker-compose.yml) sends image files, sheets >= A3, vector drawings (>= 5000 paths)
+and image-only drawing pages to docTR 1.2 (fast_base + crnn_vgg16_bn, weights baked into the image, CPU). Large pages
+are read in 1,800 px tiles at 300 dpi (PyMuPDF render), words grouped in page-wide rows. Everything else stays on
+Tesseract. For docTR results the merge keeps a line unless its word sequence is already on the page. `0` = Tesseract only.
+Bench O-008 drawings: 26/32 exact digit strings (Tesseract 10/32).
+
+Backfill on another LAN machine, apply on the server:
+
+```bash
+reocr_pages.py --db docs.db --all --only-doctr --export-jobs jobs.jsonl          # server, router on
+ocr_jobs.py jobs.jsonl results.jsonl --workers 4 --threads 3 --path-map OLD=NEW  # any machine, same image
+reocr_pages.py --db docs.db --all --only-doctr --results results.jsonl           # server
+union_ocr.py --db docs.db --old-db <backup before the docTR run>                  # add back Tesseract lines docTR missed
+```
+
+### Headings v2 — O-011
+
+`fast_pipeline.apply_headings_v2`: PDF bookmarks (`OCR_RAG_HEADINGS_BOOKMARKS`), SECTION/PART title join
+(`OCR_RAG_HEADINGS_SECTION_JOIN`), bare-label / repeated-heading filter (`OCR_RAG_HEADINGS_FILTER`); each "0" = off,
+all off = the old pipeline. Bench: E1 breadcrumbs 0 -> 105/129, E2 18 -> 65/65, H1 unchanged.
+
+Re-process existing PDFs in place (doc and page ids kept, OCR text re-merged, no re-OCR):
+
+```bash
+reprocess_headings.py build --db SNAPSHOT --out bundles --list-only ...        # which docs change (v2 off vs on)
+reprocess_headings.py build --db SNAPSHOT --out bundles --changed-from bundles/build_log.jsonl --path-map OLD=NEW
+reprocess_headings.py apply --db docs.db --bundles bundles --folder-order "Codes and Standards"
+```
+
 ## MCP OAuth configuration
 
 External clients connect to the public OCR-RAG MCP URL and discover BYOM from
