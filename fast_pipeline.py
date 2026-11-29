@@ -218,6 +218,7 @@ class LogicalLine:
     is_running: bool = False
     is_table_like: bool = False
     is_table_block: bool = False   # synthetic block holding a reconstructed pdfplumber table
+    is_heading_part: bool = False  # second line of a joined heading (SECTION n / title)
     role: str = "body"
     local_context: str = ""
     role_reasons: list[str] = field(default_factory=list)
@@ -2920,6 +2921,9 @@ def build_chunks_and_pages(
                 )
                 page_content.append(line.text)
                 continue
+            if line.is_heading_part:
+                page_content.append(line.text)
+                continue
             heading = hlookup.get((line.page_num, line.line_index))
             if heading:
                 flush_paragraph()
@@ -3007,6 +3011,215 @@ def mark_running_lines(page_lines: dict[int, list[LogicalLine]], pages: list[Pag
     return running
 
 
+# ---------------------------------------------------------------------------
+# Headings v2 (O-011): PDF bookmarks, SECTION/PART title join, repeat/label filter
+# ---------------------------------------------------------------------------
+# Each step has its own switch (env, "0" turns it off):
+#   OCR_RAG_HEADINGS_BOOKMARKS    use the PDF outline when it has >= 5 entries
+#   OCR_RAG_HEADINGS_SECTION_JOIN join "SECTION - II" lines to the title line below
+#   OCR_RAG_HEADINGS_FILTER       drop bare "Note:" labels and headings repeated
+#                                 on most pages
+# Gate: bench_o008 E1/E2 breadcrumb paths up, H1 not worse (O-011 REPORT).
+
+SECTION_ONLY_RE = re.compile(
+    r"^(section|part|chapter)\s*[-–:.]?\s*([IVXLC]+|\d{1,2}|[A-Z])\s*[-–:.]?$", re.IGNORECASE)
+BARE_LABEL_RE = re.compile(r"^(notes?|note\s*\d+|n\.?b\.?|remarks?)\s*[:.\-–]?$", re.IGNORECASE)
+
+
+def _v2_on(name: str) -> bool:
+    return os.environ.get(name, "1").lower() not in {"0", "false", "no", "off"}
+
+
+def _line_match_score(title: str, text: str) -> float:
+    a, b = comparable_title(title), comparable_title(text)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if long_.startswith(short) and len(short) >= 0.6 * len(long_):
+        return 0.95
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def _synthetic_line(page_num: int, index: int, top: float, text: str) -> LogicalLine:
+    return LogicalLine(page_num=page_num, line_index=index, top=top, left=0.0, width=0.0,
+                       height=0.0, text=text, font_size=0.0, bold=True, centered=False,
+                       word_count=len(text.split()), role="heading")
+
+
+def headings_from_bookmarks(pdf_path: Path, page_lines: dict[int, list[LogicalLine]],
+                            detected: list[HeadingEvent]) -> Optional[list[HeadingEvent]]:
+    """Headings from the PDF outline (level, title, page). Each entry is matched
+    to its text line on the target page (in outline order); an entry with no
+    matching line becomes a synthetic heading line at the top of its page.
+    Detected headings that are not outline entries are kept one level below
+    the deepest outline level, so they never break an outline path.
+    Returns None when the PDF has no usable outline."""
+    try:
+        import fitz  # PyMuPDF
+        with fitz.open(str(pdf_path)) as doc:
+            toc = doc.get_toc(simple=True)
+    except Exception:  # noqa: BLE001
+        return None
+    toc = [(int(lvl), normalize_space(title), int(page)) for lvl, title, page in toc
+           if normalize_space(title) and 1 <= int(page) <= max(page_lines or {0: None})]
+    if len(toc) < 5:
+        return None
+    max_level = max(lvl for lvl, _t, _p in toc)
+    cursor: dict[int, int] = {}          # page -> position after the last matched line
+    synth_index = -1
+    out: list[HeadingEvent] = []
+    used: set[tuple[int, int]] = set()
+    for lvl, title, page in toc:
+        lines = page_lines.get(page, [])
+        start = cursor.get(page, 0)
+        best, best_pos, best_two = 0.0, None, False
+        for pos in range(start, len(lines)):
+            ln = lines[pos]
+            if ln.is_running or ln.is_table_block or ln.is_heading_part or is_page_number(ln.text):
+                continue
+            sc = _line_match_score(title, ln.text)
+            two = False
+            if pos + 1 < len(lines) and sc < 0.9:
+                sc2 = _line_match_score(title, ln.text + " " + lines[pos + 1].text)
+                if sc2 > sc:
+                    sc, two = sc2, True
+            if sc > best:
+                best, best_pos, best_two = sc, pos, two
+            if best >= 0.95:
+                break
+        if best_pos is not None and best >= 0.8:
+            line = lines[best_pos]
+            if best_two:
+                lines[best_pos + 1].is_heading_part = True
+            cursor[page] = best_pos + (2 if best_two else 1)
+            reasons = ["bookmark"]
+        else:
+            top = lines[start].top - 0.5 if start < len(lines) else 0.0
+            line = _synthetic_line(page, synth_index, top, title)
+            synth_index -= 1
+            lines.insert(start, line)
+            page_lines[page] = lines
+            cursor[page] = start + 1
+            reasons = ["bookmark", "bookmark_unplaced"]
+        used.add((line.page_num, line.line_index))
+        scheme, number, _lvl, _t = parse_numbering(title)
+        out.append(HeadingEvent(id=0, page_num=page, line_index=line.line_index, top=line.top,
+                                left=line.left, text=title[:260], level=min(lvl, 6), score=9.0,
+                                confidence=0.99, reasons=reasons, numbering=number, scheme=scheme))
+    outline_keys = {(h.page_num, comparable_title(h.text)) for h in out}
+    for h in detected:
+        if (h.page_num, h.line_index) in used or (h.page_num, comparable_title(h.text)) in outline_keys:
+            continue
+        h.level = min(max_level + max(1, h.level), 6)
+        if "below_bookmarks" not in h.reasons:
+            h.reasons.append("below_bookmarks")
+        out.append(h)
+    return out
+
+
+def join_section_title_lines(page_lines: dict[int, list[LogicalLine]],
+                             headings: list[HeadingEvent]) -> tuple[list[HeadingEvent], int]:
+    """A line holding only "SECTION - II" / "PART 3" plus the title line below it
+    become one level-1 heading; numbered clauses that follow move one level down
+    (SECTION = 1, N = 2, N.N = 3; "(a)" one deeper than the clause above)."""
+    by_key = {(h.page_num, h.line_index): h for h in headings}
+    toc_pages = {pn for pn, lines in page_lines.items() if is_toc_page(lines)}
+    joined: list[HeadingEvent] = []
+    for pn in sorted(page_lines):
+        if pn in toc_pages:
+            continue
+        lines = page_lines[pn]
+        for pos, ln in enumerate(lines):
+            if ln.is_running or ln.is_table_block or not SECTION_ONLY_RE.match(normalize_space(ln.text)):
+                continue
+            nxt = None
+            for cand in lines[pos + 1:pos + 3]:
+                t = normalize_space(cand.text)
+                if cand.is_running or cand.is_table_block or not t:
+                    continue
+                if parse_numbering(t)[0] in {"decimal", "alpha_decimal"} or len(t.split()) > 14:
+                    break
+                nxt = cand
+                break
+            text = normalize_space(ln.text) + (" " + normalize_space(nxt.text) if nxt else "")
+            if nxt:
+                nxt.is_heading_part = True
+                by_key.pop((pn, nxt.line_index), None)
+            old = by_key.pop((pn, ln.line_index), None)
+            m = SECTION_ONLY_RE.match(normalize_space(ln.text))
+            joined.append(HeadingEvent(
+                id=0, page_num=pn, line_index=ln.line_index, top=ln.top, left=ln.left,
+                text=text[:260], level=1, score=max(old.score if old else 0, 8.0), confidence=0.9,
+                reasons=["section_join"], numbering=f"{m.group(1).upper()} {m.group(2)}", scheme="section"))
+    if len(joined) < 2:
+        return headings, 0
+    rest = list(by_key.values())
+    ordered = sorted(rest + joined, key=lambda h: (h.page_num, h.top, h.left))
+    first = min((h.page_num, h.top) for h in joined)
+    last_level = 1
+    for h in ordered:
+        if (h.page_num, h.top) < first:
+            continue
+        if h.scheme == "section":
+            h.level, last_level = 1, 1
+            continue
+        if h.scheme == "decimal" and h.numbering:
+            parts = [p for p in h.numbering.split(".") if p]
+            h.level = min(len(parts) + 1, 6)
+            last_level = h.level
+        elif h.scheme in {"alpha", "roman"}:
+            h.level = min(last_level + 1, 6)
+        else:
+            h.level = max(h.level, 2)
+    return ordered, len(joined)
+
+
+def filter_repeated_and_label_headings(headings: list[HeadingEvent], total_pages: int) -> tuple[list[HeadingEvent], int]:
+    """Drop bare labels ("Note:", "Notes") and unnumbered headings whose text
+    appears as a heading on at least a third of the pages (running headers)."""
+    pages_by_text: dict[str, set[int]] = {}
+    for h in headings:
+        pages_by_text.setdefault(comparable_title(h.text), set()).add(h.page_num)
+    limit = max(3, total_pages // 3)
+    keep = []
+    for h in headings:
+        t = normalize_space(h.text)
+        if "bookmark" in h.reasons:
+            keep.append(h)
+            continue
+        if BARE_LABEL_RE.match(t):
+            continue
+        if not h.scheme and len(pages_by_text.get(comparable_title(t), ())) >= limit:
+            continue
+        keep.append(h)
+    return keep, len(headings) - len(keep)
+
+
+def apply_headings_v2(pdf_path: Path, page_lines: dict[int, list[LogicalLine]],
+                      headings: list[HeadingEvent]) -> tuple[list[HeadingEvent], list[str]]:
+    notes: list[str] = []
+    used_bookmarks = False
+    if _v2_on("OCR_RAG_HEADINGS_BOOKMARKS"):
+        bm = headings_from_bookmarks(pdf_path, page_lines, headings)
+        if bm is not None:
+            headings, used_bookmarks = bm, True
+            notes.append(f"headings_v2: bookmarks ({sum('bookmark' in h.reasons for h in bm)} entries)")
+    if not used_bookmarks and _v2_on("OCR_RAG_HEADINGS_SECTION_JOIN"):
+        headings, n = join_section_title_lines(page_lines, headings)
+        if n:
+            notes.append(f"headings_v2: joined {n} SECTION/PART title lines")
+    if _v2_on("OCR_RAG_HEADINGS_FILTER"):
+        headings, n = filter_repeated_and_label_headings(headings, len(page_lines))
+        if n:
+            notes.append(f"headings_v2: dropped {n} repeated/label headings")
+    headings = sorted(headings, key=lambda h: (h.page_num, h.top, h.left))
+    for idx, h in enumerate(headings, start=1):
+        h.id = idx
+    return headings, notes
+
+
 def run_fast_pipeline(
     pdf_path: Path,
     output_dir: Path,
@@ -3071,6 +3284,9 @@ def run_fast_pipeline(
         attach_breadcrumbs(headings, document_context.breadcrumb_root)
         nest_decimal_headings_under_preamble(headings, document_context.breadcrumb_root)
         anchor_mixed_document_decimal_headings(headings, document_context.breadcrumb_root)
+        headings, v2_notes = apply_headings_v2(source_pdf, page_lines, headings)
+        attach_breadcrumbs(headings, document_context.breadcrumb_root)
+        warnings.extend(v2_notes)
         warnings.extend(heading_warnings)
         chunks, page_records = build_chunks_and_pages(page_lines, headings, document_context)
         sections = build_sections(headings, len(pages), document_context)
