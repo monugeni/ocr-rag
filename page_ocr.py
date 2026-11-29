@@ -232,14 +232,20 @@ def tesseract_lines(png, dpi: int) -> tuple[list[str], float, int]:
     return out, mean, len(confs)
 
 
-def ocr_page(src, page_num: int, dpi: int | None = None) -> dict:
-    """Render + OCR one page. Pure: touches no database."""
+def ocr_page(src, page_num: int, dpi: int | None = None, engine: str = "tesseract") -> dict:
+    """Render + OCR one page. Pure: touches no database.
+
+    engine: "tesseract" (default) or "doctr" (tiled docTR, for drawings)."""
     dpi = dpi or page_ocr_dpi()
     t0 = time.time()
     work = Path(tempfile.mkdtemp(prefix="page-ocr-"))
     try:
-        png, used = render_page(src, page_num, dpi, work)
-        lines, conf, words = tesseract_lines(png, used)
+        if engine == "doctr":
+            png, used = render_page_doctr(src, page_num, dpi, work)
+            lines, conf, words = doctr_lines(png)
+        else:
+            png, used = render_page(src, page_num, dpi, work)
+            lines, conf, words = tesseract_lines(png, used)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return {
@@ -249,8 +255,168 @@ def ocr_page(src, page_num: int, dpi: int | None = None) -> dict:
         "mean_conf": round(conf, 1),
         "words": words,
         "dpi": used,
+        "engine": engine,
         "seconds": round(time.time() - t0, 1),
     }
+
+
+# ---------------------------------------------------------------------------
+# docTR router (O-009): drawings, large sheets, vector drawings and image files
+# ---------------------------------------------------------------------------
+# Bench O-008 (office/2026-11-28-pdf-tools-bench, 4.3): on the J281 drawings
+# docTR fast_base + crnn_vgg16_bn on 1,800-px tiles found 26/32 exact digit
+# strings vs Tesseract 10/32. Ordinary scanned pages stay on Tesseract
+# (faster, as accurate). Off unless OCR_RAG_OCR_ROUTER is set.
+
+DOCTR_TILE = 1800
+DOCTR_OVERLAP = 300
+DOCTR_WHOLE_MAX = 3600   # pages up to this many px on the long side go in one piece
+
+_DOCTR = None
+_DOCTR_LOCK = None
+
+
+def ocr_router_enabled() -> bool:
+    return os.environ.get("OCR_RAG_OCR_ROUTER", "").lower() in {"1", "true", "yes", "on"}
+
+
+def doctr_wanted(page_type: str | None, own_chars: int, source_is_image: bool = False,
+                 geometry: dict | None = None) -> bool:
+    """docTR for image files, large sheets, vector drawings and image-only
+    drawing pages; Tesseract for everything else. Only when the router is on."""
+    if not ocr_router_enabled():
+        return False
+    if source_is_image:
+        return True
+    if geometry:
+        if max(geometry.get("width", 0), geometry.get("height", 0)) >= LARGE_FORMAT_PT:
+            return True
+        if geometry.get("paths", 0) >= VECTOR_PATHS:
+            return True
+    return (page_type or "") == "drawing" and own_chars < THIN_PAGE_CHARS
+
+
+def _doctr_model():
+    global _DOCTR, _DOCTR_LOCK
+    if _DOCTR is None:
+        import threading
+        import torch
+        from doctr.models import ocr_predictor
+        torch.set_num_threads(int(os.environ.get("OCR_RAG_DOCTR_THREADS", "2")))
+        _DOCTR = ocr_predictor(det_arch="fast_base", reco_arch="crnn_vgg16_bn",
+                               pretrained=True, assume_straight_pages=True)
+        _DOCTR_LOCK = threading.Lock()
+    return _DOCTR, _DOCTR_LOCK
+
+
+def _tiles(h: int, w: int, size: int = DOCTR_TILE, ovl: int = DOCTR_OVERLAP):
+    """Overlapping tiles and each tile's core box: a word is kept only by the
+    tile whose core holds its centre, so overlaps give no duplicates."""
+    step = size - ovl
+    xs = list(range(0, max(1, w - ovl), step))
+    ys = list(range(0, max(1, h - ovl), step))
+    for y in ys:
+        for x in xs:
+            core = (x + (ovl / 2 if x > 0 else 0), y + (ovl / 2 if y > 0 else 0),
+                    x + size - ovl / 2 if x != xs[-1] else w,
+                    y + size - ovl / 2 if y != ys[-1] else h)
+            yield x, y, core
+
+
+def render_page_doctr(src, page_num: int, dpi: int, work_dir) -> tuple[Path, int]:
+    """Grayscale page image at exactly `dpi` for docTR. PDFs are rendered with
+    PyMuPDF and images are scaled to `dpi`: that is how the O-008 bench fed
+    docTR (26/32 exact digit strings); pdftoppm renders gave 24/32."""
+    src = Path(src)
+    out = Path(work_dir) / f"d{page_num}.png"
+    if is_image_file(src):
+        # Same route as the bench: wrap the image in a PDF, render with PyMuPDF.
+        src = image_to_pdf(src, work_dir)
+    import fitz
+    with fitz.open(str(src)) as doc:
+        pm = doc[page_num - 1].get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+        pm.save(str(out))
+    return out, dpi
+
+
+def doctr_items(png) -> list[tuple]:
+    """docTR words of a page image: (x0, y0, x1, y1, text, conf, block_key, line_key)
+    in page pixels. Large pages are read in overlapping tiles; a word is kept only
+    by the tile whose core holds its centre."""
+    import numpy as np
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    with Image.open(png) as im:
+        img = np.asarray(im.convert("L"))
+    h, w = img.shape[:2]
+    model, lock = _doctr_model()
+    if max(h, w) <= DOCTR_WHOLE_MAX:
+        boxes = [(0, 0, (0, 0, w, h), img)]
+    else:
+        boxes = [(x, y, core, img[y:y + DOCTR_TILE, x:x + DOCTR_TILE])
+                 for x, y, core in _tiles(h, w)]
+    items = []
+    for ti, (ox, oy, core, tile) in enumerate(boxes):
+        th, tw = tile.shape[:2]
+        with lock:
+            res = model([np.stack([tile] * 3, axis=-1)])
+        for bi, blk in enumerate(res.pages[0].blocks):
+            for li, ln in enumerate(blk.lines):
+                for wd in ln.words:
+                    (x0, y0), (x1, y1) = wd.geometry
+                    cx, cy = ox + (x0 + x1) / 2 * tw, oy + (y0 + y1) / 2 * th
+                    if not (core[0] <= cx < core[2] and core[1] <= cy < core[3]):
+                        continue
+                    if not any(ch.isalnum() for ch in wd.value):
+                        continue
+                    items.append((ox + x0 * tw, oy + y0 * th, ox + x1 * tw, oy + y1 * th,
+                                  wd.value, float(wd.confidence) * 100, (ti, bi), (ti, bi, li)))
+    return items
+
+
+def group_rows(items, ytol: float = 0.6) -> list[str]:
+    """Page-wide text rows: words whose vertical centres are within ytol of the
+    word height, left to right (the O-008 bench grouping, 26/32 on drawings)."""
+    items = sorted(items, key=lambda t: ((t[1] + t[3]) / 2, t[0]))
+    rows, cur, cy, ch = [], [], None, None
+    for it in items:
+        yc, hh = (it[1] + it[3]) / 2, max(1.0, it[3] - it[1])
+        if cur and abs(yc - cy) <= ytol * max(ch, hh):
+            cur.append(it)
+        else:
+            if cur:
+                rows.append(cur)
+            cur, cy, ch = [it], yc, hh
+    if cur:
+        rows.append(cur)
+    return [" ".join(t[4] for t in sorted(r, key=lambda t: t[0])) for r in rows]
+
+
+def group_blocks(items) -> list[str]:
+    """docTR's own blocks and lines, blocks ordered top-down then left-right."""
+    blocks: dict = {}
+    for it in items:
+        b = blocks.setdefault(it[6], {"y": it[1], "x": it[0], "lines": {}})
+        b["y"], b["x"] = min(b["y"], it[1]), min(b["x"], it[0])
+        b["lines"].setdefault(it[7], []).append(it)
+    out = []
+    for b in sorted(blocks.values(), key=lambda b: (round(b["y"] / 40), b["x"])):
+        for ln in b["lines"].values():
+            out.append(" ".join(t[4] for t in sorted(ln, key=lambda t: t[0])))
+    return out
+
+
+def doctr_lines(png, group: str | None = None) -> tuple[list[str], float, int]:
+    """OCR a page image with docTR -> (lines, mean confidence 0-100, word count).
+    group: 'rows' (default, page-wide rows) or 'blocks' (docTR blocks);
+    env OCR_RAG_DOCTR_GROUP overrides."""
+    items = doctr_items(png)
+    group = group or os.environ.get("OCR_RAG_DOCTR_GROUP", "rows")
+    lines = group_blocks(items) if group == "blocks" else group_rows(items)
+    out = [ln for ln in lines if sum(ch.isalnum() for ch in ln) >= 2]
+    confs = [it[5] for it in items]
+    mean = sum(confs) / len(confs) if confs else 0.0
+    return out, mean, len(confs)
 
 
 def strip_ocr_block(content: str) -> str:
@@ -267,24 +433,35 @@ def _tokens(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
-def merge_ocr_text(existing: str, ocr_lines: list[str]) -> tuple[str, str]:
+def merge_ocr_text(existing: str, ocr_lines: list[str], mode: str = "new_words") -> tuple[str, str]:
     """Append OCR lines that add words the page text lacks.
+
+    mode "new_words" (Tesseract): keep a line if >= 40 % of its words are new.
+    mode "sequence" (docTR drawings): keep a line unless its whole word
+    sequence already appears contiguously in the page text, so part numbers
+    and notes whose single words occur elsewhere (title blocks) survive.
 
     Returns (new page content, appended text). The appended text is "" when
     OCR found nothing new; then the content is the existing text unchanged
     (minus any older [OCR] block).
     """
     base = strip_ocr_block(existing or "")
-    have = set(_tokens(base))
+    base_toks = _tokens(base)
+    have = set(base_toks)
+    base_seq = " " + " ".join(base_toks) + " "
     added: list[str] = []
     seen: set[str] = set()
     for line in ocr_lines:
         toks = _tokens(line)
         if not toks:
             continue
-        new = [t for t in toks if t not in have]
-        if len(new) / len(toks) < 0.4:
-            continue
+        if mode == "sequence":
+            if " " + " ".join(toks) + " " in base_seq:
+                continue
+        else:
+            new = [t for t in toks if t not in have]
+            if len(new) / len(toks) < 0.4:
+                continue
         key = " ".join(toks)
         if key in seen:
             continue

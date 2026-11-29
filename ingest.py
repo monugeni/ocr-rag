@@ -1547,11 +1547,25 @@ def _apply_page_ocr(source_path: Path, pages: list[dict], chunks: list[dict]) ->
         return summary
     print(f"  Page OCR: {len(todo)} page(s) at {summary['dpi']} dpi...")
     t0 = time.time()
+    def run_one(page):
+        """Tesseract, or docTR for drawings/large sheets/images when the router
+        is on. An image-only 'drawing' page goes to Tesseract first: if that
+        reads as a scanned text page it stays Tesseract, else docTR."""
+        num = int(page["page_num"])
+        own = len((page.get("content") or "").strip())
+        g = geom.get(num)
+        if not page_ocr.doctr_wanted(page.get("page_type"), own, is_img, g):
+            return page_ocr.ocr_page(source_path, num, summary["dpi"])
+        large = is_img or (g and (max(g.get("width", 0), g.get("height", 0)) >= page_ocr.LARGE_FORMAT_PT
+                                  or g.get("paths", 0) >= page_ocr.VECTOR_PATHS))
+        if not large:
+            res = page_ocr.ocr_page(source_path, num, summary["dpi"])
+            if page_ocr.ocr_text_page(page.get("page_type"), own, res["mean_conf"], res["text"], g):
+                return res
+        return page_ocr.ocr_page(source_path, num, summary["dpi"], engine="doctr")
+
     with ThreadPoolExecutor(page_ocr.page_ocr_workers()) as ex:
-        futs = {
-            ex.submit(page_ocr.ocr_page, source_path, int(page["page_num"]), summary["dpi"]): (page, reason)
-            for page, reason in todo
-        }
+        futs = {ex.submit(run_one, page): (page, reason) for page, reason in todo}
         for fut in as_completed(futs):
             page, reason = futs[fut]
             try:
@@ -1560,19 +1574,23 @@ def _apply_page_ocr(source_path: Path, pages: list[dict], chunks: list[dict]) ->
                 summary["failed"] += 1
                 print(f"  Page OCR failed on page {page['page_num']}: {exc}")
                 continue
+            if res.get("engine") == "doctr":
+                summary["pages_doctr"] = summary.get("pages_doctr", 0) + 1
             own_chars = len((page.get("content") or "").strip())
-            if page_ocr.ocr_text_page(page.get("page_type"), own_chars, res["mean_conf"],
+            if res.get("engine") != "doctr" and page_ocr.ocr_text_page(page.get("page_type"), own_chars, res["mean_conf"],
                                       res["text"], geom.get(int(page["page_num"]))):
                 page["page_type"] = "text"  # scanned text page, not a drawing
                 summary["pages_reclassified_text"] = summary.get("pages_reclassified_text", 0) + 1
-            content, added = page_ocr.merge_ocr_text(page.get("content") or "", res["lines"])
+            content, added = page_ocr.merge_ocr_text(page.get("content") or "", res["lines"],
+                                                     "sequence" if res.get("engine") == "doctr" else "new_words")
             if not added:
                 continue
             page["content"] = content
             chunks.extend(page_ocr.ocr_chunk_dicts(
                 added, int(page["page_num"]), page.get("breadcrumb") or "",
                 {"reason": reason, "dpi": res["dpi"], "mean_conf": res["mean_conf"],
-                 "engine": "tesseract psm3", "run": "ingest"},
+                 "engine": "doctr fast_base+crnn_vgg16_bn tiles" if res.get("engine") == "doctr"
+                 else "tesseract psm3", "run": "ingest"},
             ))
             summary["pages_with_new_text"] += 1
     summary["seconds"] = round(time.time() - t0, 1)

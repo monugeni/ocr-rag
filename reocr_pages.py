@@ -122,10 +122,14 @@ def plan_pages(conn, docs, args):
             if p["id"] in done and not args.redo:
                 already += 1
                 continue
+            engine = "doctr" if page_ocr.doctr_wanted(p["page_type"], len(own.strip()), is_img,
+                                                      geom.get(p["page_num"])) else "tesseract"
+            if args.only_doctr and engine != "doctr":
+                continue
             reasons[reason] += 1
             tasks.append({"doc": d, "src": src, "page_id": p["id"],
                           "page_num": p["page_num"], "reason": reason,
-                          "geometry": geom.get(p["page_num"])})
+                          "geometry": geom.get(p["page_num"]), "engine": engine})
     return tasks, reasons, already, missing
 
 
@@ -155,12 +159,14 @@ def apply_result(conn, task, res, sha, embedder):
     if page is None:
         return {"status": "page_gone"}
     before = page["content"] or ""
-    content, added = page_ocr.merge_ocr_text(before, res["lines"])
+    content, added = page_ocr.merge_ocr_text(
+        before, res["lines"], "sequence" if res.get("engine") == "doctr" else "new_words")
 
     new_chunks = page_ocr.ocr_chunk_dicts(
         added, page["page_num"], page["breadcrumb"] or "",
         {"reason": task["reason"], "dpi": res["dpi"], "mean_conf": res["mean_conf"],
-         "engine": "tesseract psm3", "run": "reocr_pages"})
+         "engine": "doctr fast_base+crnn_vgg16_bn tiles" if res.get("engine") == "doctr"
+         else "tesseract psm3", "run": "reocr_pages"})
     # Always embed: documents that had no text before OCR have no embeddings
     # yet, and a later full-document embed replaces these rows (no duplicates).
     # Encode before writing so the SQLite write lock is held only briefly.
@@ -178,8 +184,8 @@ def apply_result(conn, task, res, sha, embedder):
         conn.execute("UPDATE pages SET content = ?, char_count = ? WHERE id = ?",
                      (content, len(content), page["id"]))
     own = len(page_ocr.strip_ocr_block(before).strip())
-    if page_ocr.ocr_text_page(page["page_type"], own, res["mean_conf"], res["text"],
-                              task.get("geometry")):
+    if res.get("engine") != "doctr" and page_ocr.ocr_text_page(
+            page["page_type"], own, res["mean_conf"], res["text"], task.get("geometry")):
         conn.execute("UPDATE pages SET page_type = 'text' WHERE id = ?", (page["id"],))
 
     inserted = []
@@ -288,6 +294,12 @@ def main() -> int:
                     help="redo pages whose last run is older than this (page_ocr_runs.ran_at, "
                          "UTC 'YYYY-MM-DD HH:MM:SS'); newer pages are skipped, so restarts resume")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--export-jobs", metavar="FILE",
+                    help="write the unique OCR jobs (JSONL) for ocr_jobs.py and stop")
+    ap.add_argument("--results", metavar="FILE",
+                    help="apply OCR results computed by ocr_jobs.py instead of running OCR")
+    ap.add_argument("--only-doctr", action="store_true",
+                    help="only pages the router sends to docTR (needs OCR_RAG_OCR_ROUTER=1)")
     ap.add_argument("--reclassify-only", action="store_true",
                     help="no OCR: turn already-OCR'd scanned text pages from 'drawing' into 'text'")
     args = ap.parse_args()
@@ -322,8 +334,30 @@ def main() -> int:
         if key_path not in sha_cache:
             sha_cache[key_path] = sha256_file(t["src"])
         t["sha"] = sha_cache[key_path]
-        groups[(t["sha"], t["page_num"])].append(t)
+        groups[(t["sha"], t["page_num"], t["engine"])].append(t)
     print(f"Unique (file, page) OCR jobs: {len(groups)}", flush=True)
+    if args.export_jobs:
+        with open(args.export_jobs, "w") as f:
+            for (sha, pnum, eng), ts in groups.items():
+                f.write(json.dumps({"key": f"{sha}|{pnum}|{eng}", "path": str(ts[0]["src"]),
+                                    "page_num": pnum, "engine": eng}) + "\n")
+        print(f"Wrote {len(groups)} jobs to {args.export_jobs}", flush=True)
+        return 0
+    precomputed = None
+    if args.results:
+        precomputed = {}
+        for line in open(args.results):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if "result" in r:
+                precomputed[r["key"]] = r["result"]
+        missing = [k for k in groups if f"{k[0]}|{k[1]}|{k[2]}" not in precomputed]
+        print(f"Results loaded: {len(precomputed)}; jobs without a result (skipped): {len(missing)}",
+              flush=True)
+        for k in missing:
+            groups.pop(k)
 
     embedder = Embedder()
     touched_docs = set()
@@ -339,7 +373,11 @@ def main() -> int:
             if key is None:
                 return False
             first = groups[key][0]
-            pending[ex.submit(page_ocr.ocr_page, first["src"], first["page_num"], dpi)] = key
+            if precomputed is not None:
+                pending[ex.submit(lambda r: r, precomputed[f"{key[0]}|{key[1]}|{key[2]}"])] = key
+            else:
+                pending[ex.submit(page_ocr.ocr_page, first["src"], first["page_num"], dpi,
+                                  first["engine"])] = key
             return True
 
         for _ in range(max(1, args.workers) * 2):
@@ -365,7 +403,7 @@ def main() -> int:
                     n_done += 1
                     n_added += 1 if out.get("added") else 0
                     print(f"  [{n_done + n_err}/{len(tasks)}] doc {t['doc']['id']} p{t['page_num']} "
-                          f"{t['reason']} {res['seconds']}s words={res['words']} "
+                          f"{t['reason']}/{res.get('engine')} {res['seconds']}s words={res['words']} "
                           f"conf={res['mean_conf']} added={out.get('added', 0)} "
                           f"chunks={out.get('chunks', 0)}", flush=True)
                 submit_next()

@@ -7,6 +7,9 @@ services:
       - "8200:8200"
       - "8201:8201"
     env_file: .env
+    environment:
+      # O-009: docTR OCR for drawings / large sheets / TIFFs; 0 = Tesseract only
+      OCR_RAG_OCR_ROUTER: "1"
     volumes:
       # Existing prod data, mounted at the identical path — no data moves.
       - /btrfs/ocr-rag/data:/btrfs/ocr-rag/data
